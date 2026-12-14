@@ -666,6 +666,7 @@ class Hd96Instance extends InstanceBase {
       meter_bar: {
         type: 'advanced',
         name: 'Meter: VU Bar on the Button',
+        affectedProperties: [],
         description: 'Draws a vertical VU meter bar on the right edge of the button (calibrated: yellow from -10 dB, red from 0 dB). Input channels only.',
         options: [
           { type: 'dropdown', label: 'Input channel', id: 'channel', default: 'input:0', choices: Array.from({ length: 144 }, (_, i) => ({ id: `input:${i}`, label: `Input ${i + 1}` })), minChoicesForSearch: 3 },
@@ -710,57 +711,45 @@ class Hd96Instance extends InstanceBase {
   }
 
   initPresets() {
-    const white = { color: 0xffffff };
-    const red = { bgcolor: 0xc80000, color: 0xffffff };
+    // structured preset API (base 2.2.2): setPresetDefinitions(structure, presets)
+    const structure = [];
     const presets = {};
     const v = (id) => `$(${this.label}:${id})`;
-    const muteButton = (category, name, text, action, feedbacks) => ({
-      type: 'button', category, name,
-      style: { text, size: '14', color: 0xffffff, bgcolor: 0x000000 },
-      steps: [{ down: [action], up: [] }],
-      feedbacks,
-    });
-    for (const bus of BUSES) {
-      if (!['input', 'mix', 'main', 'master'].includes(bus.id)) continue;
-      for (let ui = 1; ui <= Math.min(bus.count, 48); ui++) {
-        const fb = [{ feedbackId: 'mute_state', options: { channel: `${bus.id}:${ui - 1}` }, style: red }];
-        if (bus.id === 'input') fb.push({ feedbackId: 'meter_bar', options: { channel: `input:${ui - 1}`, barWidth: 8 }, style: {} });
-        presets[`mute_${bus.id}_${ui}`] = muteButton(
-          `Mute: ${bus.label}`,
-          `${bus.label} ${ui} mute`,
-          `${v(`${bus.id}_name_${ui}`)}\n${v(`${bus.id}_fader_${ui}`)}`,
-          { actionId: 'mute', options: { channel: `${bus.id}:${ui - 1}`, mode: 'toggle' } },
-          fb
-        );
+
+    const muteSection = (bus, sectionId, sectionName) => {
+      const ids = [];
+      for (let ui = 1; ui <= bus.count; ui++) {
+        const pid = `mute_${bus.id}_${ui}`;
+        const fb = [{ feedbackId: 'mute_state', options: { channel: `${bus.id}:${ui - 1}` }, style: { bgcolor: 0xc80000, color: 0xffffff } }];
+        if (bus.id === 'input') fb.push({ feedbackId: 'meter_bar', options: { channel: `input:${ui - 1}`, barWidth: 8 } });
+        presets[pid] = {
+          name: `${bus.label} ${ui} mute`,
+          type: 'simple',
+          style: { text: `${v(`${bus.id}_name_${ui}`)}\n${v(`${bus.id}_fader_${ui}`)}`, size: '14', color: 0xffffff, bgcolor: 0x000000 },
+          steps: [{ down: [{ actionId: 'mute', options: { channel: `${bus.id}:${ui - 1}`, mode: 'toggle' } }], up: [] }],
+          feedbacks: fb,
+        };
+        ids.push(pid);
       }
-    }
-    for (let ui = 1; ui <= 12; ui++) {
-      presets[`mutegroup_${ui}`] = muteButton(
-        'Mute Groups', `Mute group ${ui}`,
-        `MG ${ui}\n${v(`mutegroup_name_${ui}`)}`,
-        { actionId: 'mute', options: { channel: `mutegroup:${ui - 1}`, mode: 'toggle' } },
-        [{ feedbackId: 'mute_state', options: { channel: `mutegroup:${ui - 1}` }, style: red }]
-      );
-    }
+      structure.push({ id: sectionId, name: sectionName, definitions: ids });
+    };
+
+    muteSection(BUSES.find(b => b.id === 'input'), 'mute_input', 'Mute: Input');
+    muteSection(BUSES.find(b => b.id === 'mix'), 'mute_mix', 'Mute: Mix (IEM)');
+    muteSection(BUSES.find(b => b.id === 'main'), 'mute_main', 'Mute: Main Out / Matrix');
+    muteSection(BUSES.find(b => b.id === 'master'), 'mute_master', 'Mute: Master');
+    muteSection(BUSES.find(b => b.id === 'mutegrp'), 'mute_mutegrp', 'Mute Groups');
+
+    structure.push({ id: 'status', name: 'Status', definitions: ['connection'] });
     presets.connection = {
-      type: 'button', category: 'Status', name: 'Connection',
+      name: 'Connection',
+      type: 'simple',
       style: { text: 'HD96', size: '18', color: 0xffffff, bgcolor: 0x780000 },
       steps: [{ down: [], up: [] }],
       feedbacks: [{ feedbackId: 'console_online', options: {}, style: { bgcolor: 0x008c00, color: 0xffffff } }],
     };
-    // 진단: presets 내 undefined/null 탐지
-    for (const [pid, pr] of Object.entries(presets)) {
-      const bad = [];
-      const scan = (o, path) => {
-        if (o === undefined) { bad.push('undefined@' + path); return; }
-        if (o === null) { bad.push('null@' + path); return; }
-        if (Array.isArray(o)) o.forEach((v2, k) => scan(v2, path + '[' + k + ']'));
-        else if (typeof o === 'object') for (const k of Object.keys(o)) scan(o[k], path + '.' + k);
-      };
-      scan(pr, pid);
-      if (bad.length) this.log('warn', 'preset ' + pid + ' issues: ' + bad.join(', '));
-    }
-    this.setPresetDefinitions(presets);
+
+    this.setPresetDefinitions(structure, presets);
   }
 
   updateVariableDefinitions() {
