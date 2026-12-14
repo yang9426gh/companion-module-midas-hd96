@@ -52,7 +52,8 @@ class Hd96Instance extends InstanceBase {
     this.meterLevels = {};       // ch0-based index -> 0~255
     this._meterFlushTimer = null;
     this._meterDirty = false;
-    this.state = { faders: {}, mutes: {}, hpf: {}, names: {}, colors: {}, sources: {}, inserts: {}, insertB: {}, version: null };
+    this._barCache = new Map();
+    this.state = { faders: {}, mutes: {}, hpf: {}, names: {}, colors: {}, sources: {}, inserts: {}, insertB: {}, selected: null, version: null };
     this.writesEnabled = false;
   }
 
@@ -62,6 +63,7 @@ class Hd96Instance extends InstanceBase {
     this.updateActions();
     this.updateFeedbacks();
     this.updateVariableDefinitions();
+    // initPresets: base 2.2.2는 structured preset API 필요 — 추후 구현
     this.connect();
   }
 
@@ -105,6 +107,11 @@ class Hd96Instance extends InstanceBase {
             if (bus.muteParam) expected.push(`msg:enPPCSwitchMessage;pt:${bus.pt}/${i};param:${bus.muteParam};`);
           }
         }
+        // Automation (현재 씬/쇼 이름 — 공식 모듈 + 라이브 검증) + SELECT된 채널 추적
+        expected.push('msg:SharedTransient;pt:Automation/0;param:CurrentSceneName;');
+        expected.push('msg:SharedTransient;pt:Automation/0;param:CurrentShowName;');
+        expected.push('msg:SharedTransient;pt:Automation/0;param:CurrentPlaylistName;');
+        expected.push('msg:LocalTransient;pt:selectedChannel/0;param:channelTouch;');
         // 최대 3라운드: 구독 → 응답 확인 → 누락 키만 재구독 (콘솔이 고율 발송 프레임을 일부 드랍함)
         let missing = expected;
         for (let round = 1; round <= 10 && missing.length; round++) {
@@ -125,7 +132,7 @@ class Hd96Instance extends InstanceBase {
         client.requestVersion();
         this.log('info', 'HD96 initial subscription complete');
         // 파라미터 동기화 완료 후 미터 스트림 시작 (동시 시작 시 콘솔 push 대역 잠식됨 — 2026-12-13 검증)
-        if (!this.meterClient) this.startMeterClient();
+        if (!this.meterClient && this.config.enableMeters !== false) this.startMeterClient();
         // 씬 변경 등으로 콘솔이 구독을 초기화하는 경우 대비: push 침묵 감시 → 전체 재구독
         // (주의: 조용한 콘솔은 push가 원래 없음 — push를 한 번이라도 본 후 침묵할 때만 재구독)
         this._lastPushTs = Date.now();
@@ -154,6 +161,23 @@ class Hd96Instance extends InstanceBase {
       const touched = new Set();
       for (const { key, value } of params) {
         this._receivedKeys.add(key);
+        // Automation (씬/쇼 이름) + SELECT 채널 — pt가 'en'이 아닌 특수 키들
+        if (key.endsWith('param:CurrentSceneName;')) { vars.automation_scene = String(value); continue; }
+        if (key.endsWith('param:CurrentShowName;')) { vars.automation_show = String(value); continue; }
+        if (key.endsWith('param:CurrentPlaylistName;')) { vars.automation_playlist = String(value); continue; }
+        if (key.endsWith('param:channelTouch;')) {
+          // value = { pathType, index } — 콘솔 SELECT 버튼으로 선택된 채널
+          if (value && typeof value === 'object') {
+            const pathTypes = { 1: 'input', 2: 'mix', 3: 'master', 4: 'main', 11: 'vca' };
+            const busId = pathTypes[value.pathType] || `type${value.pathType}`;
+            const busObj = BUSES.find(b => b.id === busId);
+            const ui = (value.index ?? 0) + 1;
+            this.state.selected = busObj ? { bus: busObj, ui } : null;
+            vars.selected_channel = busObj ? `${busObj.label} ${ui}` : `type ${value.pathType} ${ui}`;
+            touched.add('selected_on_console');
+          }
+          continue;
+        }
         const m = key.match(/pt:(en[A-Za-z]+)\/(\d+);param:([A-Za-z]+);/);
         if (!m || value === null || value === undefined) continue;
         const bus = busById(BUSES.find(b => b.pt === m[1])?.id || m[1]);
@@ -293,6 +317,10 @@ class Hd96Instance extends InstanceBase {
           if (this._meterSent[id] === qv) continue; // 변경 없으면 스킵
           this._meterSent[id] = qv;
           vars[id] = qv;
+          // dB 보정 (공식 모듈 검증: 0 dB = byte 170, 0.25 dB/스텝, pre-fader)
+          const idDb = `${bus.id}_meter_db_${i + 1}`;
+          const db = Math.round(((v - 170) / 4) * 10) / 10;
+          if (this._meterSent[idDb] !== db) { this._meterSent[idDb] = db; vars[idDb] = db; }
         }
       }
       if (Object.keys(vars).length) {
@@ -332,6 +360,13 @@ class Hd96Instance extends InstanceBase {
         tooltip: 'HD96 IP address (static address recommended)',
         default: '',
         regex: Regex.IP,
+      },
+      {
+        type: 'checkbox',
+        id: 'enableMeters',
+        label: 'Audio meters (TCP 5555 — about 1 MB/s of network traffic)',
+        default: true,
+        width: 12,
       },
       {
         type: 'number',
@@ -418,6 +453,29 @@ class Hd96Instance extends InstanceBase {
           this.state.mutes[vk] = target;
           this.setVariableValues({ [`${bus.id}_mute_${vk.split('_')[1]}`]: target ? 'MUTED' : 'ON' });
           this.checkFeedbacksById('mute_state');
+        },
+      },
+      fader_adjust: {
+        name: 'Fader: Adjust Level (relative dB — for encoders)',
+        description: 'Adjusts the fader by a delta from its current level. Useful for rotary encoders.',
+        options: [
+          channelOption('Channel (category — number)'),
+          { type: 'number', id: 'delta', label: 'Adjustment in dB (negative to lower)', default: 1, min: -70, max: 70, step: 0.5 },
+        ],
+        callback: async (action) => {
+          if (!writeGuard()) return;
+          const { bus, i0, vk } = parseChannel(action.options.channel);
+          if (!bus.faderParam) return this.log('warn', `${bus.label} channels have no fader level`);
+          const current = this.state.faders[vk];
+          if (typeof current !== 'number') return this.log('warn', 'Fader level not received from the console yet');
+          const delta = Number(action.options.delta);
+          // 바닥(-60 이하)에서 위로 올릴 때는 -60부터 시작 (공식 모듈 방식)
+          const base = current <= -60 && delta > 0 ? -60 : current;
+          const next = Math.min(10, Math.max(-60, base + delta));
+          this.client.setParameter({ pt: bus.pt, index: i0, param: bus.faderParam }, 'enPPCFaderMessage', cvFloat(next));
+          this.state.faders[vk] = next;
+          this.setVariableValues({ [`${bus.id}_fader_${vk.split('_')[1]}`]: Math.round(next * 10) / 10 });
+          this.checkFeedbacksById('fader_above');
         },
       },
       pan: {
@@ -594,13 +652,125 @@ class Hd96Instance extends InstanceBase {
           return { bgcolor: '#' + rgb.toString(16).padStart(6, '0') };
         },
       },
+      selected_on_console: {
+        type: 'boolean',
+        name: 'Selected on the Console (SELECT key)',
+        description: 'True when this channel is the one selected on the console surface.',
+        options: [channelOption('Channel (category — number)')],
+        callback: (fb) => {
+          const { bus, ui } = parseChannel(fb.options.channel);
+          const sel = this.state.selected;
+          return !!(sel && sel.bus.id === bus.id && sel.ui === ui);
+        },
+      },
+      meter_bar: {
+        type: 'advanced',
+        name: 'Meter: VU Bar on the Button',
+        description: 'Draws a vertical VU meter bar on the right edge of the button (calibrated: yellow from -10 dB, red from 0 dB). Input channels only.',
+        options: [
+          { type: 'dropdown', label: 'Input channel', id: 'channel', default: 'input:0', choices: Array.from({ length: 144 }, (_, i) => ({ id: `input:${i}`, label: `Input ${i + 1}` })), minChoicesForSearch: 3 },
+          { type: 'number', label: 'Bar width (px)', id: 'barWidth', default: 8, min: 2, max: 36 },
+        ],
+        callback: (fb) => {
+          const i0 = parseInt(String(fb.options.channel).split(':')[1], 10);
+          const v = this.meterLevels[i0];
+          if (v === undefined || !fb.image) return {};
+          const percent = Math.round((v / 255) * 100);
+          const width = Math.max(2, Math.min(36, Number(fb.options.barWidth) || 8));
+          const height = Math.max(8, fb.image.height - 6);
+          // 캘리브레이션 (공식 모듈): 0 dB = byte 170, 0.25 dB/스텝
+          const byteToPct = (db) => (170 + db * 4) / 255 * 100;
+          const yellowAt = byteToPct(-10);
+          const redAt = byteToPct(0);
+          const lit = Math.round((height * Math.max(0, Math.min(100, percent))) / 100);
+          const key = `${width}x${height}:${lit}`;
+          let buf = this._barCache.get(key);
+          if (!buf) {
+            buf = Buffer.alloc(width * height * 4);
+            for (let y = 0; y < height; y++) {
+              const fromBottom = height - y;
+              let rgb = [45, 45, 45];
+              if (fromBottom <= lit) rgb = fromBottom >= redAt ? [230, 30, 30] : fromBottom >= yellowAt ? [240, 200, 0] : [0, 200, 60];
+              for (let x = 0; x < width; x++) {
+                const i2 = (y * width + x) * 4;
+                buf[i2] = rgb[0]; buf[i2 + 1] = rgb[1]; buf[i2 + 2] = rgb[2]; buf[i2 + 3] = 255;
+              }
+            }
+            if (this._barCache.size > 2000) this._barCache.clear();
+            this._barCache.set(key, buf);
+          }
+          return {
+            imageBuffer: buf,
+            imageBufferEncoding: { pixelFormat: 'RGBA' },
+            imageBufferPosition: { x: fb.image.width - width - 3, y: 3, width, height },
+          };
+        },
+      },
     });
+  }
+
+  initPresets() {
+    const white = { color: 0xffffff };
+    const red = { bgcolor: 0xc80000, color: 0xffffff };
+    const presets = {};
+    const v = (id) => `$(${this.label}:${id})`;
+    const muteButton = (category, name, text, action, feedbacks) => ({
+      type: 'button', category, name,
+      style: { text, size: '14', color: 0xffffff, bgcolor: 0x000000 },
+      steps: [{ down: [action], up: [] }],
+      feedbacks,
+    });
+    for (const bus of BUSES) {
+      if (!['input', 'mix', 'main', 'master'].includes(bus.id)) continue;
+      for (let ui = 1; ui <= Math.min(bus.count, 48); ui++) {
+        const fb = [{ feedbackId: 'mute_state', options: { channel: `${bus.id}:${ui - 1}` }, style: red }];
+        if (bus.id === 'input') fb.push({ feedbackId: 'meter_bar', options: { channel: `input:${ui - 1}`, barWidth: 8 }, style: {} });
+        presets[`mute_${bus.id}_${ui}`] = muteButton(
+          `Mute: ${bus.label}`,
+          `${bus.label} ${ui} mute`,
+          `${v(`${bus.id}_name_${ui}`)}\n${v(`${bus.id}_fader_${ui}`)}`,
+          { actionId: 'mute', options: { channel: `${bus.id}:${ui - 1}`, mode: 'toggle' } },
+          fb
+        );
+      }
+    }
+    for (let ui = 1; ui <= 12; ui++) {
+      presets[`mutegroup_${ui}`] = muteButton(
+        'Mute Groups', `Mute group ${ui}`,
+        `MG ${ui}\n${v(`mutegroup_name_${ui}`)}`,
+        { actionId: 'mute', options: { channel: `mutegroup:${ui - 1}`, mode: 'toggle' } },
+        [{ feedbackId: 'mute_state', options: { channel: `mutegroup:${ui - 1}` }, style: red }]
+      );
+    }
+    presets.connection = {
+      type: 'button', category: 'Status', name: 'Connection',
+      style: { text: 'HD96', size: '18', color: 0xffffff, bgcolor: 0x780000 },
+      steps: [{ down: [], up: [] }],
+      feedbacks: [{ feedbackId: 'console_online', options: {}, style: { bgcolor: 0x008c00, color: 0xffffff } }],
+    };
+    // 진단: presets 내 undefined/null 탐지
+    for (const [pid, pr] of Object.entries(presets)) {
+      const bad = [];
+      const scan = (o, path) => {
+        if (o === undefined) { bad.push('undefined@' + path); return; }
+        if (o === null) { bad.push('null@' + path); return; }
+        if (Array.isArray(o)) o.forEach((v2, k) => scan(v2, path + '[' + k + ']'));
+        else if (typeof o === 'object') for (const k of Object.keys(o)) scan(o[k], path + '.' + k);
+      };
+      scan(pr, pid);
+      if (bad.length) this.log('warn', 'preset ' + pid + ' issues: ' + bad.join(', '));
+    }
+    this.setPresetDefinitions(presets);
   }
 
   updateVariableDefinitions() {
     const vars = {
       connected: { label: 'Connection status (ONLINE/OFFLINE/CONNECTING/IP_TAKEN)' },
       console_version: { label: 'Console firmware version' },
+      automation_scene: { label: 'Current scene name (from console automation)' },
+      automation_show: { label: 'Current show name' },
+      automation_playlist: { label: 'Current playlist name' },
+      selected_channel: { label: 'Channel currently selected on the console (SELECT key)' },
     };
     for (const bus of BUSES) {
       for (let ui = 1; ui <= bus.count; ui++) {
@@ -609,6 +779,7 @@ class Hd96Instance extends InstanceBase {
         vars[`${bus.id}_mute_${ui}`] = { label: `${bus.label} ${ui} mute state` };
         if (['input', 'mix', 'main', 'master'].includes(bus.id)) {
           vars[`${bus.id}_meter_${ui}`] = { label: `${bus.label} ${ui} audio meter (0-255, 8-step quantized, changed values only)` };
+          vars[`${bus.id}_meter_db_${ui}`] = { label: `${bus.label} ${ui} audio meter (dB, calibrated 0 dB = byte 170)` };
         }
         vars[`${bus.id}_color_${ui}`] = { label: `${bus.label} ${ui} console colour (#RRGGBB)` };
         if (bus.id === 'input') {
