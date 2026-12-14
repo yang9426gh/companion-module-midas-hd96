@@ -1,0 +1,22 @@
+{
+  "id": "midas-hd96",
+  "name": "midas-hd96",
+  "shortname": "hd96",
+  "description": "Midas HD96 direct control (ZeroMQ/Protobuf)",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "git+https://github.com/yang9426gh/companion-module-midas-hd96.git",
+  "bugs": "https://github.com/yang9426gh/companion-module-midas-hd96/issues",
+  "maintainers": [{ "name": "kcpc" }],
+  "runtime": {
+    "type": "node22",
+    "api": "nodejs-ipc",
+    "apiVersion": "1.12.1",
+    "entrypoint": "../main.js"
+  },
+  "legacyIds": [],
+  "manufacturer": "Midas",
+  "products": ["HD96-24"],
+  "keywords": ["Audio", "Mixer"],
+  "isPrerelease": true
+}
